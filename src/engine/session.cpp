@@ -280,7 +280,8 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
 }
 
 std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t branch_id,
-                                          std::vector<VisionSpan>* out_vision) {
+                                          std::vector<VisionSpan>* out_vision,
+                                          SessionStore* live) {
     sync_async();
     auto it = std::find_if(branches_.begin(), branches_.end(),
                            [branch_id](const Branch& b) { return b.id == branch_id; });
@@ -290,8 +291,9 @@ std::int32_t SessionStore::restore_branch(model::ModelRuntime& rt, std::uint64_t
     rt.restore_full_from(it->data.data(), pos, it->history);
     rt.set_rope_delta(it->rope_delta);
     if (out_vision != nullptr) *out_vision = it->vision;
-    clear();
-    take(rt);
+    SessionStore& dst = live != nullptr ? *live : *this;
+    dst.clear();
+    dst.take(rt);
     return pos;
 }
 
@@ -796,7 +798,7 @@ bool SessionStore::save_disk_branch(const model::ModelRuntime& rt,
 }
 
 std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t disk_id,
-                                        std::vector<VisionSpan>* out_vision) {
+                                        std::vector<VisionSpan>* out_vision, SessionStore* live) {
     sync_async();
     std::int32_t pos        = 0;
     std::int32_t rope_delta = 0;
@@ -810,8 +812,9 @@ std::int32_t SessionStore::restore_disk(model::ModelRuntime& rt, std::uint64_t d
     }
     rt.restore_full_from(payload.data(), pos, hist);
     rt.set_rope_delta(rope_delta);
-    clear();
-    take(rt);
+    SessionStore& dst = live != nullptr ? *live : *this;
+    dst.clear();
+    dst.take(rt);
     spdlog::info("restored disk KV snapshot at {} tokens ({:.1f} MiB)", pos,
                  double(payload.size()) / double(1ULL << 20));
     return pos;
