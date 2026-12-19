@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -43,6 +44,19 @@ int main() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir);
+
+    // 0. A snapshot at p holds the state after tokens [0, p): it serves a prompt whose first p
+    //    tokens match (p <= lcp) and leaves at least one prompt token to feed (p <= len - 1).
+    {
+        const std::vector<std::int32_t> pos{120, 300};
+        require(select_snapshot(pos, 300, 400) == std::optional<std::size_t>{1},
+                "snapshot ending exactly at the divergence point is accepted");
+        require(select_snapshot(pos, 299, 400) == std::optional<std::size_t>{0},
+                "snapshot past the divergence point is skipped");
+        require(select_snapshot(pos, 400, 300) == std::optional<std::size_t>{0},
+                "snapshot covering the whole prompt is skipped");
+        require(!select_snapshot(pos, 0, 400).has_value(), "no common prefix, no snapshot");
+    }
 
     // 1. Save two prefixes (pos=300 and pos=600) + verify dedup and persistence across restart.
     std::vector<std::int32_t> tok_a(700);
@@ -93,11 +107,18 @@ int main() {
         auto m1 = reloaded.find_best_disk(exact_601);
         require(m1.has_value() && m1->position == 600, "exact prompt hits pos=600");
 
-        // Diverging at token 450 (lcp=450 -> limit=449 -> skips 600, hits 300).
+        // Diverging at token 450 (lcp=450 -> limit=450 -> skips 600, hits 300).
         std::vector<std::int32_t> div_450 = tok_a;
         div_450[450] = 999999;
         auto m2 = reloaded.find_best_disk(div_450);
         require(m2.has_value() && m2->position == 300, "diverging prompt hits pos=300");
+
+        // Diverging at token 600, the unfed token stored with the pos=600 entry: tokens [0, 600)
+        // all match (lcp=600 -> limit=600 -> hits 600).
+        std::vector<std::int32_t> div_600 = tok_a;
+        div_600[600] = 999999;
+        auto m3 = reloaded.find_best_disk(div_600);
+        require(m3.has_value() && m3->position == 600, "prompt diverging at the snapshot hits pos=600");
 
         // Unrelated prompt misses cleanly.
         std::vector<std::int32_t> other(500, 42);
@@ -209,6 +230,6 @@ int main() {
     }
 
     fs::remove_all(dir, ec);
-    std::printf("PASS test_kv_disk_cache (restart, prefix match, fingerprint, CRC, LRU, vision)\n");
+    std::printf("PASS test_kv_disk_cache (snapshot boundary, restart, prefix match, fingerprint, CRC, LRU, vision)\n");
     return 0;
 }

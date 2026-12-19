@@ -56,7 +56,7 @@ struct VisionSpan {
                                                     std::span<const VisionSpan> a_vision,
                                                     std::span<const VisionSpan> b_vision) noexcept;
 
-// Index of the snapshot to restore (largest position <= min(lcp - 1, prompt_len - 1), position
+// Index of the snapshot to restore (largest position <= min(lcp, prompt_len - 1), position
 // > 0), or nullopt.
 [[nodiscard]] std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
                                                          std::size_t lcp, std::size_t prompt_len);

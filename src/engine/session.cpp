@@ -170,7 +170,11 @@ std::size_t common_prefix_with_vision(std::span<const std::int32_t> a,
 std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
                                            std::size_t lcp, std::size_t prompt_len) {
     if (lcp == 0 || prompt_len == 0) return std::nullopt;
-    const std::size_t limit = std::min(lcp - 1, prompt_len - 1);
+    // A snapshot at position p holds the state after tokens [0, p): it serves any prompt whose
+    // first p tokens match (p <= lcp) and leaves at least one prompt token to feed. A finished
+    // request whose stop token (and the newline after it) were accepted drafts has fed them, so
+    // its snapshot ends exactly where the next turn's prompt diverges from the stored sequence.
+    const std::size_t limit = std::min(lcp, prompt_len - 1);
     std::optional<std::size_t> best;
     for (std::size_t i = 0; i < positions.size(); ++i) {
         const std::int32_t p = positions[i];
@@ -211,7 +215,7 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt,
     for (const Branch& b : branches_) {
         const std::size_t lcp = common_prefix_with_vision(b.tokens, prompt, b.vision, prompt_vision);
         if (lcp == 0) continue;
-        const std::size_t limit = std::min(lcp - 1, prompt.size() - 1);
+        const std::size_t limit = std::min(lcp, prompt.size() - 1);  // as select_snapshot
         if (b.position <= 0 || static_cast<std::size_t>(b.position) > limit) continue;
         if (!best || b.position > best->position) {
             best = BranchMatch{b.id, b.position};
@@ -589,7 +593,7 @@ SessionStore::find_best_disk(std::span<const std::int32_t> prompt,
     for (const DiskEntry& e : disk_entries_) {
         const std::size_t lcp = common_prefix_with_vision(e.tokens, prompt, e.vision, prompt_vision);
         if (lcp == 0) continue;
-        const std::size_t limit = std::min(lcp - 1, prompt.size() - 1);
+        const std::size_t limit = std::min(lcp, prompt.size() - 1);  // as select_snapshot
         if (e.position <= 0 || static_cast<std::size_t>(e.position) > limit) continue;
         if (!best || e.position > best->position) {
             best = BranchMatch{e.id, e.position};
