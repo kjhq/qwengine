@@ -226,7 +226,8 @@ SessionStore::find_best_branch(std::span<const std::int32_t> prompt,
 
 bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                                std::uint64_t protect_branch_id,
-                               std::span<const VisionSpan> seq_vision) {
+                               std::span<const VisionSpan> seq_vision,
+                               const model::KvSpill* spill) {
     sync_async();
     if (slots_ == 0 || branch_budget_bytes_ == 0) return false;
     const std::int32_t pos = rt.position();
@@ -271,7 +272,7 @@ bool SessionStore::park_branch(const model::ModelRuntime& rt, std::span<const st
         b.tokens.assign(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(pos) + 1);
         b.vision     = prefix_vision;
         b.data.resize(need);
-        rt.snapshot_full_to(b.data.data(), pos);
+        rt.snapshot_full_to(b.data.data(), pos, spill);
         branch_bytes_ += b.data.size();
         branches_.push_back(std::move(b));
         spdlog::debug("parked branch {} at {} tokens ({:.1f} MiB, {} cached)",

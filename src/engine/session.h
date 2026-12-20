@@ -30,6 +30,7 @@
 
 namespace qwengine::model {
 class ModelRuntime;
+struct KvSpill;
 }
 
 namespace qwengine::engine {
@@ -175,9 +176,11 @@ public:
 
     // Parks the live runtime state + `seq` into the LRU branch cache before a diverging request
     // overwrites GPU KV/GDN state. If `protect_branch_id != 0`, that branch will not be evicted.
+    // `spill`: the slot's KV spill (its spilled positions are read from there).
     bool park_branch(const model::ModelRuntime& rt, std::span<const std::int32_t> seq,
                      std::uint64_t protect_branch_id = 0,
-                     std::span<const VisionSpan> seq_vision = {});
+                     std::span<const VisionSpan> seq_vision = {},
+                     const model::KvSpill* spill = nullptr);
 
     // Restores full GPU state from the parked branch with `branch_id`, returning its position (or
     // 0 if not found). Clears the stale linear snapshots of `live` (default: this store; with
