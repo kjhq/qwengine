@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@ struct StateOptions {
   bool has_dflash = false;
   bool has_dmtp = false;  // DMTP draft K/V: 4 sliding rings + 1 full-context cache
   bool dmtp_fp8 = false;  // full-context DMTP cache as E4M3 + per-(token, head) scales
+  kernels::IdxKeys idx_keys = kernels::IdxKeys::BF16;  // QSA indexer block keys (indexer_state_bytes)
   int32_t loop_passes = 1;       // recurrent core passes (1 = no looping)
   int32_t loop_core_start = 12;  // inclusive
   int32_t loop_core_end = 28;    // exclusive
@@ -38,7 +40,8 @@ struct StateOptions {
 struct QsaLayerState {
   kernels::QsaKvCache kv;
   __nv_bfloat16* ring = nullptr;        // [16][128]
-  __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128]
+  __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128] (kernels::IdxKeys layout)
+  kernels::IdxKeys idx_keys = kernels::IdxKeys::BF16;
 };
 
 // A position-major plane of the state: tokens < n occupy its first
@@ -47,6 +50,22 @@ struct PositionRegion {
   std::size_t offset = 0;  // from the start of the state allocation
   std::size_t bytes = 0;
   std::size_t bytes_per_token = 0;
+
+  // Bytes holding positions [0, tokens), in whole 64-token pages.
+  [[nodiscard]] std::size_t bytes_below(int32_t tokens) const noexcept {
+    const int64_t pages = (int64_t(tokens) + kernels::kQsaKvPageTokens - 1) / kernels::kQsaKvPageTokens;
+    return pages <= 0 ? 0 : std::min(bytes, std::size_t(pages) * kernels::kQsaKvPageTokens * bytes_per_token);
+  }
+};
+
+// Host copy of a state's position regions for positions [from, to) (whole 64-token pages; region
+// order). Multi-slot VRAM admission spills a slot's KV above its initial mapping here before
+// ModelState::release_growth, and restores it bit for bit when the slot's sequence continues.
+struct KvSpill {
+  std::vector<unsigned char> data;
+  int32_t from = 0;
+  int32_t to = 0;
+  [[nodiscard]] bool empty() const noexcept { return data.empty(); }
 };
 
 class ModelState {
@@ -72,6 +91,23 @@ class ModelState {
     grow_capacity(needed_tokens);
   }
 
+  // Device bytes ensure_capacity(needed_tokens) would newly map (whole 4096-token steps; 0 without
+  // VMM or when already mapped).
+  [[nodiscard]] std::size_t growth_bytes(int32_t needed_tokens) const;
+
+  // Unmaps everything ensure_capacity mapped beyond the initial mapping and returns the bytes
+  // released. Positions >= initial_tokens() lose their contents: the caller drops the sequence
+  // held in this state. Synchronizes the device first. No-op (0) without VMM.
+  std::size_t release_growth();
+  [[nodiscard]] int32_t initial_tokens() const noexcept { return initial_tokens_; }
+
+  // KV spill (see KvSpill): host bytes of positions [from, to); copies them out (synchronizes the
+  // device; `from` page aligned, [0, to) mapped); restores positions [spill.from, min(to, spill.to))
+  // after mapping them. Everything outside the position regions is left alone.
+  [[nodiscard]] std::size_t spill_bytes(int32_t from, int32_t to) const;
+  void spill_positions(KvSpill& out, int32_t from, int32_t to) const;
+  void unspill_positions(const KvSpill& spill, int32_t to);
+
   // New sequence: zeroes everything outside position_regions (those are written before they
   // are read, and their tails may hold elastic expert slots). GDN step control: source =
   // destination = slot 0.
@@ -86,6 +122,7 @@ class ModelState {
   [[nodiscard]] const StateOptions& options() const noexcept { return options_; }
   [[nodiscard]] unsigned char* base() const noexcept { return base_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
+  [[nodiscard]] kernels::IdxKeys idx_keys() const noexcept { return options_.idx_keys; }
 
   // GDN: one state pool + verify record buffer per recurrent loop pass (source == destination).
   [[nodiscard]] int32_t num_loop_passes() const noexcept { return loop_passes_; }
@@ -100,6 +137,7 @@ class ModelState {
   [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer, int32_t pass = 0) const;
 
   [[nodiscard]] int32_t qsa_cache_index(int32_t layer, int32_t pass = 0) const;
+  [[nodiscard]] int32_t num_qsa_caches() const noexcept { return num_qsa_caches_; }
   [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const { return qsa_.at(std::size_t(cache)); }
 
   // PLE conv state bf16 [9][10240] (oldest first).
@@ -137,6 +175,7 @@ class ModelState {
   StateOptions options_;
   int32_t capacity_ = 0;
   int32_t mapped_tokens_ = 0;
+  int32_t initial_tokens_ = 0;
   int32_t loop_passes_ = 1;
   int32_t base_qsa_caches_ = kQsaCaches;
   int32_t core_qsa_first_ = 0;
