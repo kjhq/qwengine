@@ -98,8 +98,9 @@ public:
     void release_host_mappings();
 
     // Starts a non-blocking idle-only background pre-warmer for cold OS page cache when system
-    // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1).
-    void start_background_prewarm();
+    // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1). With
+    // allow_partial, short of that headroom it prewarms the shards that leave 8 GiB available.
+    void start_background_prewarm(bool allow_partial = false);
     // Pauses/resumes background prewarm while active inference is running so prewarm never
     // competes with decode/prefill for DRAM, L3 cache, or page-cache locks.
     void pause_prewarm() noexcept { prewarm_pause_.fetch_add(1, std::memory_order_relaxed); }
@@ -117,6 +118,17 @@ public:
                              std::uint8_t* staging);
     void gather_tokens_finish();
 
+    // gather_tokens_begin for T <= 32 rows of different sequences (one batched decode step): row t
+    // hashes tokens[t] after histories[t]. Same staging layout [T][16][row_bytes()]; finish with
+    // gather_tokens_finish().
+    void gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
+                           std::uint8_t* staging);
+    // Batched verify (B * W <= 32 rows, one async gather): rows b*W .. b*W+W-1 are sequence b's tokens
+    // tokens[b*W ..] hashed in order after histories[b], as gather_tokens_begin hashes one
+    // sequence's W tokens. Same staging layout; finish with gather_tokens_finish().
+    void gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories, int B,
+                           std::uint8_t* staging);
+
 private:
     struct MappedFile {
         std::filesystem::path path;
@@ -133,10 +145,15 @@ private:
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
+    // Mapped address of n-gram row `row` (host-mapped mode).
+    const std::uint8_t* row_address(std::uint64_t row) const noexcept;
     void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                       std::size_t end) const noexcept;
     void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
-                        std::size_t chunk) noexcept;
+                        std::size_t chunk, bool willneed = false) noexcept;
+    // Hands async_ids_[0, n) to the worker pool (the caller waited for stragglers). willneed: the
+    // threads first start page-cache reads of all n rows (madvise), then copy (every gather).
+    void dispatch_async(std::uint8_t* staging, std::size_t n, bool willneed = false);
 
     PleParams params_{};
     bool int4_                  = false;
@@ -150,7 +167,10 @@ private:
     std::uint64_t lookups_ = 0;
 
     // Lightweight persistent work-stealing worker pool for parallel PLE gathers.
-    static constexpr int kAsyncMaxT = 16;
+    // Rows of one async gather: gather_tokens_begin keeps 2.1's 16-row limit (larger T falls back
+    // to the synchronous gather); the batched gathers take up to 32 rows in one dispatch.
+    static constexpr int kAsyncTokensMaxT = 16;
+    static constexpr int kAsyncMaxT       = 32;
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
     std::vector<std::thread> workers_;
@@ -160,7 +180,9 @@ private:
     std::uint8_t* job_staging_            = nullptr;
     std::size_t job_total_                = 0;
     std::size_t job_chunk_                = 64;
+    bool job_willneed_                    = false;
     std::atomic<std::size_t> job_next_{0};
+    std::atomic<std::size_t> job_advise_next_{0};
     std::atomic<std::size_t> job_done_{0};
     std::atomic<std::size_t> workers_left_{0};
     std::uint64_t async_ids_[kAsyncMaxT * kNgramHeads]{};
