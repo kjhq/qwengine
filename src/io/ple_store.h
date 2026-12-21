@@ -145,15 +145,16 @@ private:
     void ensure_gather_pool();
     void stop_gather_pool();
     void stop_prewarm();
-    // Mapped address of n-gram row `row` (host-mapped mode).
+    [[nodiscard]] bool all_mappings_resident() const noexcept;
+    void refresh_residency() noexcept;
+    // Address of n-gram row `row` (mapped file or resident INT4 table).
     const std::uint8_t* row_address(std::uint64_t row) const noexcept;
     void gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                       std::size_t end) const noexcept;
     void run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
-                        std::size_t chunk, bool willneed = false) noexcept;
-    // Hands async_ids_[0, n) to the worker pool (the caller waited for stragglers). willneed: the
-    // threads first start page-cache reads of all n rows (madvise), then copy (every gather).
-    void dispatch_async(std::uint8_t* staging, std::size_t n, bool willneed = false);
+                        std::size_t chunk) noexcept;
+    // Hands async_ids_[0, n) to the worker pool (the caller waited for stragglers).
+    void dispatch_async(std::uint8_t* staging, std::size_t n);
 
     PleParams params_{};
     bool int4_                  = false;
@@ -180,15 +181,16 @@ private:
     std::uint8_t* job_staging_            = nullptr;
     std::size_t job_total_                = 0;
     std::size_t job_chunk_                = 64;
-    bool job_willneed_                    = false;
-    std::atomic<std::size_t> job_next_{0};
     std::atomic<std::size_t> job_advise_next_{0};
+    std::atomic<std::size_t> job_next_{0};
     std::atomic<std::size_t> job_done_{0};
     std::atomic<std::size_t> workers_left_{0};
     std::uint64_t async_ids_[kAsyncMaxT * kNgramHeads]{};
     bool async_active_                    = false;
 
     // Non-blocking idle-only page-cache pre-warmer for host-RAM mode.
+    std::atomic<bool> mappings_resident_{false};
+    std::uint64_t next_residency_check_ = 0;
     std::atomic<bool> prewarm_stop_{false};
     std::atomic<int> prewarm_pause_{0};
     std::thread prewarm_thread_;

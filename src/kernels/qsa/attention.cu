@@ -1056,7 +1056,7 @@ struct PairSharedLayout {
     static constexpr int sel1   = sel0 + kSelCache * 4;
     static constexpr int qscale = sel1 + kSelCache * 4;              // per-row Holder L1 scale for QK f16acc
     // Every format (K8V8, K8V4, K4V4): ~30736 B, 3 CTAs/SM.
-    static constexpr int bytes_k8v8 = ((qscale + kPairRows * 4) + 15) & ~15;
+    static constexpr int bytes = ((qscale + kPairRows * 4) + 15) & ~15;
 };
 static_assert(PairSharedLayout::kPairRows * kOStride * 4 <= kChunkKeys * kStride * 2,
               "pair output staging reuses sK");
@@ -2101,7 +2101,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
             if (rem >= 2) {
                 const dim3 pair_grid(static_cast<unsigned>((rem + 1) / 2), qsa::kKvHeads, 1u);
                 qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
-                                                    PairSharedLayout::bytes_k8v8, stream>>>(
+                                                    PairSharedLayout::bytes, stream>>>(
                     planes, q_rem, qkv_rem, pos_rem, sel_rem, cnt_rem, rem, out_rem);
                 CUDA_CHECK(cudaGetLastError());
                 return;
@@ -2116,7 +2116,7 @@ void launch(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_bfloat16
         if (tokens >= 2) {
             const dim3 pair_grid(static_cast<unsigned>((tokens + 1) / 2), qsa::kKvHeads, 1u);
             qsa_attention_pair_kernel<Format><<<pair_grid, dim3(kThreads),
-                                                PairSharedLayout::bytes_k8v8, stream>>>(
+                                                PairSharedLayout::bytes, stream>>>(
                 planes, q, qkv, positions, selected, counts, tokens, out);
         } else {
             CUDA_CHECK(pdl_launch(qsa_attention_kernel<Format, false>, grid, dim3(kThreads),
@@ -2199,13 +2199,15 @@ void qsa_attention(const QsaKvCache& cache, const __nv_bfloat16* q, const __nv_b
             reinterpret_cast<const void*>(qsa_attention_kernel<QsaKvFormat::BF16, false>),
         };
         if constexpr (kHalfGroup) {
-            if constexpr (PairSharedLayout::bytes_k8v8 > 48 * 1024) {
+            // Dead (every pair format fits 48 KB), but kept: removing it changes the order in
+            // which the pair kernels are instantiated, and with it the K8V8 kernel's SASS.
+            if constexpr (PairSharedLayout::bytes > 48 * 1024) {
                 CUDA_CHECK(cudaFuncSetAttribute(qsa_attention_pair_kernel<QsaKvFormat::K8V4>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                PairSharedLayout::bytes_k8v8));
+                                                PairSharedLayout::bytes));
                 CUDA_CHECK(cudaFuncSetAttribute(qsa_attention_pair_kernel<QsaKvFormat::K4V4>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                PairSharedLayout::bytes_k8v8));
+                                                PairSharedLayout::bytes));
             }
         }
         for (const void* kernel : kernels) {

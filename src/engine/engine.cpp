@@ -512,11 +512,10 @@ private:
     bool batch_verify_ = false;
     std::array<int, model::kBatchMaxRows + 1> batch_width_{};
     std::unique_ptr<engine::SpeculationController> controller_;
-    // PR #28 moved the image-span type into engine/session.h; PR #30/#31 code refers to it unqualified.
     using VisionSpan = engine::VisionSpan;
     struct SlotContext {
         std::vector<std::int32_t> seq;
-        std::vector<VisionSpan> seq_vision;
+        std::vector<engine::VisionSpan> seq_vision;
         std::unique_ptr<engine::SessionStore> linear;
         // This slot's in-context prompt-lookup index while another slot's is loaded in lookup_.
         text::PromptLookup::ContextIndex lookup_index;
@@ -617,6 +616,27 @@ kernels::QsaKvFormat to_qsa_kv(KvCacheStorage kv) {
     return kernels::QsaKvFormat::K8V8;
 }
 
+std::filesystem::path resolve_dflash_dir(const EngineOptions& options, bool strict_dflash) {
+    if (!options.dflash_dir.empty()) {
+        const std::string s = options.dflash_dir.string();
+        if (s == "none" || s == "off") return {};
+        return options.dflash_dir;
+    }
+    if (options.speculative.backend == SpeculativeBackend::Auto ||
+        options.speculative.backend == SpeculativeBackend::DFlash) {
+        const auto candidate = options.model_dir / "dflash2";
+        if (std::filesystem::exists(candidate / "config.json") &&
+            std::filesystem::exists(candidate / "model.safetensors")) {
+            return candidate;
+        }
+        if (options.speculative.backend == SpeculativeBackend::DFlash) {
+            if (std::filesystem::exists(candidate / "config.json")) return candidate;
+            if (strict_dflash) throw StartupError("--spec dflash requires --dflash-dir PATH");
+        }
+    }
+    return {};
+}
+
 EngineOptions resolve_initial_options(EngineOptions options) {
     if (options.model_dir.empty()) {
         throw std::invalid_argument("EngineOptions.model_dir is empty");
@@ -626,11 +646,7 @@ EngineOptions resolve_initial_options(EngineOptions options) {
             throw StartupError("cannot select CUDA device " + std::to_string(options.device));
         }
         const model::ModelConfig cfg = model::ModelConfig::from_model_dir(options.model_dir);
-        std::filesystem::path dflash_dir = options.dflash_dir;
-        if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash &&
-            std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
-            dflash_dir = options.model_dir / "dflash2";
-        }
+        const std::filesystem::path dflash_dir = resolve_dflash_dir(options, /*strict_dflash=*/false);
         const bool dflash = !dflash_dir.empty() &&
                             (options.speculative.backend == SpeculativeBackend::Auto ||
                              options.speculative.backend == SpeculativeBackend::DFlash);
@@ -721,13 +737,9 @@ void Engine::Impl::start_runtime() {
     std::size_t free_before = 0, total = 0;
     cudaMemGetInfo(&free_before, &total);
 
-    std::filesystem::path dflash_dir = options.dflash_dir;
-    if (dflash_dir.empty() && options.speculative.backend == SpeculativeBackend::DFlash) {
-        if (std::filesystem::exists(options.model_dir / "dflash2" / "config.json")) {
-            dflash_dir = options.model_dir / "dflash2";
-        } else {
-            throw StartupError("--spec dflash requires --dflash-dir PATH");
-        }
+    const std::filesystem::path dflash_dir = resolve_dflash_dir(options, /*strict_dflash=*/true);
+    if (options.dflash_dir.empty() && !dflash_dir.empty()) {
+        spdlog::info("auto-detected DFlash2 draft checkpoint at {}", dflash_dir.string());
     }
     const bool dflash = !dflash_dir.empty() &&
                         (options.speculative.backend == SpeculativeBackend::Auto ||
@@ -780,7 +792,10 @@ void Engine::Impl::start_runtime() {
         // snapshots for multi-turn agentic / tool-calling reuse.
         snapshot_slots = 32;
     }
-    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots);
+    sessions_ = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
+    if (options.max_branches.has_value()) {
+        sessions_->set_max_branches(*options.max_branches);
+    }
     if (integrated == 0 && rt_->slot_count() == 1) {
         sessions_->preallocate(rt_->snapshot_bytes());
     }
@@ -789,7 +804,7 @@ void Engine::Impl::start_runtime() {
         slot_ctx_.reserve(static_cast<std::size_t>(rt_->slot_count()));
         for (std::int32_t i = 0; i < rt_->slot_count(); ++i) {
             SlotContext sc;
-            sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots);
+            sc.linear = std::make_unique<engine::SessionStore>(snapshot_slots, rt_->options().mtp);
             sc.linear->disable_branch_cache();
             if (integrated == 0 && i == 0) {
                 sc.linear->preallocate(rt_->snapshot_bytes());
@@ -1037,14 +1052,15 @@ std::int32_t Engine::Impl::restore_prefix(engine::SessionStore& linear,
                                  : (use_disk || use_branch || live_pos < rt_->position());
     // A cancelled prefill can leave the drafter ring incomplete: such a state is not parked.
     if (!seq.empty() && rt_->position() > 0 && should_park && rt_->drafter_ring_complete()) {
-        sessions_->park_branch(*rt_, seq, keep_id, seq_vision, spill);
+        sessions_->park_branch(*rt_, seq, keep_id, seq_vision, &linear, spill);
     }
     std::int32_t reused = 0;
     if (use_disk) {
         reused = sessions_->restore_disk(*rt_, disk_match->id, nullptr, &linear);
     }
     if (reused == 0 && (use_branch || (use_disk && ram_pos > live_pos))) {
-        reused = sessions_->restore_branch(*rt_, branch_match->id, nullptr, &linear);
+        reused = sessions_->restore_branch(*rt_, branch_match->id, branch_match->position, nullptr,
+                                           &linear);
     }
     if (reused == 0) {
         // A spilled slot gets back the KV below the snapshot the live reuse continues from.
@@ -1125,10 +1141,7 @@ void Engine::Impl::process(RequestState& rq) {
         prompt_vision.push_back(
             engine::VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
     }
-    const auto compute_lcp = [&](const std::vector<std::int32_t>& cur_seq,
-                                 const std::vector<engine::VisionSpan>& cur_vis) -> std::size_t {
-        return engine::common_prefix_with_vision(cur_seq, prompt, cur_vis, prompt_vision);
-    };
+
 
     // Tier-0 VRAM slot selection when --slots > 1.
     if (slot_ctx_.size() > 1) {
@@ -1138,8 +1151,9 @@ void Engine::Impl::process(RequestState& rq) {
         std::int32_t best_live = 0;
         if (rq.prompt.allow_prefix_reuse && rq.options.execution.allow_prefix_reuse) {
             for (std::int32_t i = 0; i < static_cast<std::int32_t>(slot_ctx_.size()); ++i) {
-                const auto& sc            = slot_ctx_[static_cast<std::size_t>(i)];
-                const std::size_t lcp_i   = compute_lcp(sc.seq, sc.seq_vision);
+                const auto& sc = slot_ctx_[static_cast<std::size_t>(i)];
+                const std::size_t lcp_i =
+                    engine::common_prefix_with_vision(sc.seq, prompt, sc.seq_vision, prompt_vision);
                 const std::int32_t live_i = sc.linear->preview_live_reuse(lcp_i, prompt.size());
                 if (live_i > best_live) {
                     best_live = live_i;
@@ -1775,10 +1789,11 @@ std::unique_ptr<Engine::Impl::ActiveRequest> Engine::Impl::admit_request(
     apply_spec_relaxed(sampling, options.speculative);
     ar->relaxed_verify = sampling.spec_relaxed_tau > 0.0f;
 
-    std::vector<VisionSpan> prompt_vision;
+    std::vector<engine::VisionSpan> prompt_vision;
     prompt_vision.reserve(rq.prompt.images.size());
     for (const auto& img : rq.prompt.images) {
-        prompt_vision.push_back(VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
+        prompt_vision.push_back(
+            engine::VisionSpan{img.token_offset, img.token_count, img.image.content_hash});
     }
     std::int32_t chosen = -1;
     if (sized_slot >= 0 && !slot_ctx_[static_cast<std::size_t>(sized_slot)].busy) {
@@ -2266,7 +2281,7 @@ bool Engine::Impl::step_prefill(ActiveRequest& ar, bool other_active) {
         }
         sc.seq_vision.erase(
             std::remove_if(sc.seq_vision.begin(), sc.seq_vision.end(),
-                           [&](const VisionSpan& s) { return s.offset > cancel_pos; }),
+                           [&](const engine::VisionSpan& s) { return s.offset > cancel_pos; }),
             sc.seq_vision.end());
         sc.linear->drop_above(cancel_pos);
         ar.result.finish_reason = FinishReason::Cancelled;

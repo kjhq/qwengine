@@ -45,17 +45,28 @@ int main() {
     fs::remove_all(dir, ec);
     fs::create_directories(dir);
 
-    // 0. A snapshot at p holds the state after tokens [0, p): it serves a prompt whose first p
-    //    tokens match (p <= lcp) and leaves at least one prompt token to feed (p <= len - 1).
+    // 0. Reuse rule. A snapshot at p holds the state after tokens [0, p): it serves a prompt whose
+    //    first p tokens match (p <= lcp) and leaves at least one prompt token to feed
+    //    (p <= len - 1). With an MTP layer token p must match too (p <= lcp - 1).
     {
         const std::vector<std::int32_t> pos{120, 300};
-        require(select_snapshot(pos, 300, 400) == std::optional<std::size_t>{1},
+        using Index = std::optional<std::size_t>;
+        require(select_snapshot(pos, 300, 400, false) == Index{1},
                 "snapshot ending exactly at the divergence point is accepted");
-        require(select_snapshot(pos, 299, 400) == std::optional<std::size_t>{0},
+        require(select_snapshot(pos, 299, 400, false) == Index{0},
                 "snapshot past the divergence point is skipped");
-        require(select_snapshot(pos, 400, 300) == std::optional<std::size_t>{0},
+        require(select_snapshot(pos, 400, 300, false) == Index{0},
                 "snapshot covering the whole prompt is skipped");
-        require(!select_snapshot(pos, 0, 400).has_value(), "no common prefix, no snapshot");
+        require(!select_snapshot(pos, 0, 400, false).has_value(), "no common prefix, no snapshot");
+        require(select_snapshot(pos, 300, 400, true) == Index{0},
+                "MTP layer: snapshot ending at the divergence point is skipped");
+        require(select_snapshot(pos, 301, 400, true) == Index{1},
+                "MTP layer: snapshot one token before the divergence point is accepted");
+        require(!select_snapshot(pos, 1, 400, true).has_value(), "MTP layer: lcp 1, no snapshot");
+        require(reuse_limit(0, 400, false) == 0 && reuse_limit(10, 0, false) == 0 &&
+                    reuse_limit(10, 400, false) == 10 && reuse_limit(10, 400, true) == 9 &&
+                    reuse_limit(400, 400, false) == 399,
+                "reuse_limit bounds");
     }
 
     // 1. Save two prefixes (pos=300 and pos=600) + verify dedup and persistence across restart.
@@ -114,11 +125,17 @@ int main() {
         require(m2.has_value() && m2->position == 300, "diverging prompt hits pos=300");
 
         // Diverging at token 600, the unfed token stored with the pos=600 entry: tokens [0, 600)
-        // all match (lcp=600 -> limit=600 -> hits 600).
+        // all match (lcp=600 -> limit=600 -> hits 600; with an MTP layer limit=599 -> hits 300).
         std::vector<std::int32_t> div_600 = tok_a;
         div_600[600] = 999999;
         auto m3 = reloaded.find_best_disk(div_600);
-        require(m3.has_value() && m3->position == 600, "prompt diverging at the snapshot hits pos=600");
+        require(m3.has_value() && m3->position == 600,
+                "prompt diverging at the snapshot hits pos=600");
+        SessionStore with_mtp(4, /*mtp_layer=*/true);
+        with_mtp.enable_disk_cache(make_cfg(dir));
+        auto m4 = with_mtp.find_best_disk(div_600);
+        require(m4.has_value() && m4->position == 300,
+                "MTP layer: prompt diverging at the snapshot hits pos=300");
 
         // Unrelated prompt misses cleanly.
         std::vector<std::int32_t> other(500, 42);
@@ -229,7 +246,64 @@ int main() {
         }
     }
 
+    // 7. Parked RAM branch prompt-end checkpoint fallback + configurable max_branches (Issue #29).
+    {
+        SessionStore store(4);
+        require(store.max_branches() == 16, "default max_branches is 16");
+        store.set_max_branches(6);
+        require(store.max_branches() == 6, "set_max_branches updates limit");
+
+        // Turn 1 of 5 rotating conversations: prompt 300 tokens, generated 40 tokens (pos=340).
+        // Prompt-end checkpoint at 300 allows reuse even if follow-up diverges in the generated tail.
+        std::vector<std::uint8_t> full_pay(4096, 0xAAu);
+        std::vector<std::uint8_t> ckpt_pay(512, 0xBBu);
+        for (int c = 0; c < 5; ++c) {
+            std::vector<std::int32_t> seq(341);
+            std::iota(seq.begin(), seq.end(), 10000 * (c + 1));
+            SessionStore::BranchCheckpoint ck;
+            ck.position    = 300;
+            ck.rope_delta  = 0;
+            ck.history     = io::NgramHistory{c, c + 1};
+            ck.fixed_state = ckpt_pay;
+            require(store.park_branch_raw(340, 0, io::NgramHistory{c + 10, c + 11}, seq, full_pay,
+                                          0, {}, std::move(ck)),
+                    "park branch with prompt-end checkpoint");
+        }
+        require(store.branch_count() == 5, "all 5 rotating branches retained");
+        require(store.branch_bytes() == 5 * (4096 + 512), "branch_bytes tracks payload + checkpoint");
+
+        // Follow-up matching full answer (lcp=340) hits gen-end 340.
+        std::vector<std::int32_t> follow_full(380);
+        std::iota(follow_full.begin(), follow_full.begin() + 340, 20000);
+        std::iota(follow_full.begin() + 340, follow_full.end(), 99000);
+        auto m_full = store.find_best_branch(follow_full);
+        require(m_full.has_value() && m_full->position == 340,
+                "follow-up matching full answer hits gen-end 340");
+
+        // Follow-up diverging inside generated tail (e.g. stripped thinking / EOS diff at token 305)
+        // falls back to the prompt-end checkpoint at 300 instead of returning nullopt.
+        std::vector<std::int32_t> follow_div = follow_full;
+        follow_div[305]                      = 888888;
+        auto m_ckpt                          = store.find_best_branch(follow_div);
+        require(m_ckpt.has_value() && m_ckpt->position == 300,
+                "follow-up diverging in generated tail hits prompt-end checkpoint 300");
+
+        // Parking Turn 2 of conversation 1 (extends prompt-end 300, diverges at 305, ends at 420)
+        // deduplicates Turn 1 in place rather than keeping both turns in RAM.
+        std::vector<std::int32_t> turn2(421);
+        std::copy(follow_div.begin(), follow_div.begin() + 380, turn2.begin());
+        std::iota(turn2.begin() + 380, turn2.end(), 77000);
+        SessionStore::BranchCheckpoint ck2{380, 0, io::NgramHistory{1, 2}, ckpt_pay};
+        require(store.park_branch_raw(420, 0, io::NgramHistory{3, 4}, turn2, full_pay, 0, {},
+                                      std::move(ck2)),
+                "park turn 2 deduplicates turn 1");
+        require(store.branch_count() == 5, "turn 2 replaced turn 1 in place");
+        auto m_t2 = store.find_best_branch(turn2);
+        require(m_t2.has_value() && m_t2->position == 420, "turn 2 matched at 420");
+    }
+
     fs::remove_all(dir, ec);
-    std::printf("PASS test_kv_disk_cache (snapshot boundary, restart, prefix match, fingerprint, CRC, LRU, vision)\n");
+    std::printf("PASS test_kv_disk_cache (reuse rule, restart, prefix match, fingerprint, CRC, "
+                "LRU, vision, branch checkpoint)\n");
     return 0;
 }

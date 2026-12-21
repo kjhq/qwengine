@@ -163,6 +163,12 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.read_threads = parse_nonnegative_int(value("--read-threads"), "read-threads");
     } else if (arg == "--snapshots") {
         options.snapshots = parse_u32(value("--snapshots"), "snapshots");
+    } else if (arg == "--branches") {
+        const std::uint32_t branches = parse_u32(value("--branches"), "branches");
+        if (branches > 256) {
+            throw std::invalid_argument("--branches must be in [0,256]");
+        }
+        options.max_branches = branches;
     } else if (arg == "--slots") {
         const std::uint32_t slots = parse_u32(value("--slots"), "slots");
         if (slots < 1 || slots > 16) {
@@ -238,6 +244,9 @@ void validate_engine_options(const EngineOptions& options) {
         throw std::invalid_argument("--read-threads must be in [1,64]");
     }
     if (options.snapshots == 0) throw std::invalid_argument("--snapshots must be positive");
+    if (options.max_branches.has_value() && *options.max_branches > 256) {
+        throw std::invalid_argument("--branches must be in [0,256]");
+    }
     if (options.sequence_slots < 1 || options.sequence_slots > 16) {
         throw std::invalid_argument("--slots must be in [1,16]");
     }
@@ -258,7 +267,7 @@ void validate_engine_options(const EngineOptions& options) {
 
 std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
-           "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
+           "  --dflash-dir PATH         DFlash2 draft checkpoint dir (auto-detected at <model-dir>/dflash2; 'none' to disable)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
            "  --loop PATH               recurrent-depth loop adapter dir (e.g. Looped-Qwen4-35B-A3B; alias --loop-dir)\n"
            "  --loop-depth N            core loop passes (1=off, 2, 3; default: adapter default)\n"
@@ -275,6 +284,7 @@ std::string engine_flags_usage() {
            "  --no-vision               disable Qwen4-VL vision encoder (saves ~852 MiB VRAM)\n"
            "  --read-threads N          safetensors loader threads (default 8)\n"
            "  --snapshots N             session snapshot slots (default 6)\n"
+           "  --branches N              max parked RAM branch snapshots [0,256] (default 16; 0=off)\n"
            "  --slots N                 VRAM-resident sequence slots [1,16] (default 1); each\n"
            "                            slot's KV grows on demand up to --ctx; --ctx auto budgets\n"
            "                            one slot at full context and VRAM admission the rest\n"

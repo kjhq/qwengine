@@ -6,7 +6,7 @@
 
 **High-throughput C++20 / CUDA inference engine for Qwen4-35B-A3B (NVFP4) on NVIDIA Blackwell, Ada, Ampere, and DGX Spark GPUs.**
 
-[![Version](https://img.shields.io/badge/Version-2.1-00C853.svg?style=flat-square)](https://github.com/satellitedown/qwengine/releases/tag/v2.1)
+[![Version](https://img.shields.io/badge/Version-2.2-00C853.svg?style=flat-square)](https://github.com/satellitedown/qwengine/releases/tag/v2.2)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 [![CUDA](https://img.shields.io/badge/CUDA-13.4+-76B900.svg?style=flat-square&logo=nvidia&logoColor=white)](#supported-gpus)
 [![Architecture](https://img.shields.io/badge/Arch-sm__86_|_sm__89_|_sm__120a_|_sm__121a-111111.svg?style=flat-square)](#supported-gpus)
@@ -21,13 +21,12 @@
 
 ## About this fork
 
-This fork adds **continuous batching** to qwengine 2.1, so several conversations (coding agents taking turns, parallel requests) share the GPU instead of waiting for each other. A single request still runs 2.1's code path and is not slower.
+This fork adds **continuous batching** on top of qwengine 2.2, so several conversations (coding agents taking turns, parallel requests) share the GPU instead of waiting for each other. A single request still runs the single-stream code path and is not slower.
 
-- Includes the open upstream PRs [#26](https://github.com/satellitedown/qwengine/pull/26) (undeclared tool calls), [#28](https://github.com/satellitedown/qwengine/pull/28) (Anthropic image blocks), [#30](https://github.com/satellitedown/qwengine/pull/30) (`--slots`) and [#31](https://github.com/satellitedown/qwengine/pull/31) (`--max-active`), plus fixes to them.
 - `--max-batch N`: up to N decode-ready requests (max 8) in one batched target step, with a batched DFlash2 drafter and batched verify.
 - Idle conversations' KV moves to host RAM instead of being dropped (`QWENGINE_KV_SPILL_MB`, default 3072), so agents taking turns don't re-read 100k+ prompts.
 - `--idx-keys fp8|fp4`: smaller QSA indexer keys (opt-in). With `--kv k4v4 --idx-keys fp8`, four 200k-token conversations stay in VRAM at once.
-- Fixes a prefix-cache bug that made 2.1 re-read the previous answer in 40-60% of agent turns, and reads PLE rows ahead (+8% single-request decode when the PLE table isn't cached).
+- Multi-slot / time-slicing fixes (uncontended single-call prefill pipelining, per-slot prompt-lookup index, `--ctx auto` slot + vision budgeting, vision mRoPE snapshot delta tracking) and partial PLE background prewarm on 32 GB hosts.
 
 Measured at 262k context with DFlash2, against 2.1 on the same machine and flags:
 

@@ -217,6 +217,10 @@ PleStore::PleStore(const SafetensorsModel& model, std::int32_t eos, bool allow_i
         }
 #endif
         if (int4_) load_resident_int4();
+        else {
+            mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+            next_residency_check_ = 262144;
+        }
     } catch (...) {
         release_host_mappings();
         throw;
@@ -465,12 +469,29 @@ void PleStore::start_background_prewarm(bool allow_partial) {
             }
             sys::close_fd(fd);
         }
+        if (!prewarm_stop_.load(std::memory_order_relaxed)) {
+            mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+        }
     });
 }
 
 void PleStore::stop_prewarm() {
     prewarm_stop_.store(true, std::memory_order_relaxed);
     if (prewarm_thread_.joinable()) prewarm_thread_.join();
+}
+
+bool PleStore::all_mappings_resident() const noexcept {
+    if (mappings_.empty()) return true;
+    for (const auto& m : mappings_) {
+        if (!sys::mapping_mostly_resident(m.addr, m.length)) return false;
+    }
+    return true;
+}
+
+void PleStore::refresh_residency() noexcept {
+    if (mappings_.empty() || lookups_ < next_residency_check_) return;
+    mappings_resident_.store(all_mappings_resident(), std::memory_order_relaxed);
+    next_residency_check_ = lookups_ + 262144;
 }
 
 void PleStore::ensure_gather_pool() {
@@ -487,7 +508,6 @@ void PleStore::ensure_gather_pool() {
                 std::uint8_t* staging    = nullptr;
                 std::size_t total        = 0;
                 std::size_t chunk        = 64;
-                bool willneed            = false;
                 {
                     std::unique_lock lock(pool_mu_);
                     pool_cv_.wait(lock, [&] { return pool_stop_ || job_gen_ != seen; });
@@ -497,9 +517,8 @@ void PleStore::ensure_gather_pool() {
                     staging = job_staging_;
                     total   = job_total_;
                     chunk   = job_chunk_;
-                    willneed = job_willneed_;
                 }
-                run_work_steal(ids, staging, total, chunk, willneed);
+                run_work_steal(ids, staging, total, chunk);
                 workers_left_.fetch_sub(1, std::memory_order_release);
             }
         });
@@ -562,14 +581,17 @@ void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std
 }
 
 void PleStore::run_work_steal(const std::uint64_t* ids, std::uint8_t* staging, std::size_t total,
-                              std::size_t chunk, bool willneed) noexcept {
-    // The resident INT4 table (no file mappings) is in RAM already: nothing to read ahead.
-    if (willneed && !mappings_.empty()) {
-        // Phase 1: every thread starts page-cache reads of 4-row slices until all rows have one,
-        // so the copies below wait on reads that are already in flight together.
+                              std::size_t chunk) noexcept {
+    // A row of the mapped file outside the page cache faults in the copy below and waits for its
+    // own disk read, one at a time per thread. Start the reads of every row first (4-row slices
+    // shared by all threads) so the copies wait on reads already in flight together. Skip when
+    // the resident INT4 table is used or when the mapped shards are already resident in OS page
+    // cache (avoids thousands of no-op madvise syscalls on warm prefill).
+    if (!mappings_.empty() && !mappings_resident_.load(std::memory_order_relaxed)) {
         constexpr std::size_t kAdviseChunk = 4;
         for (;;) {
-            const std::size_t begin = job_advise_next_.fetch_add(kAdviseChunk, std::memory_order_relaxed);
+            const std::size_t begin =
+                job_advise_next_.fetch_add(kAdviseChunk, std::memory_order_relaxed);
             if (begin >= total) break;
             const std::size_t end = std::min(begin + kAdviseChunk, total);
             for (std::size_t i = begin; i < end; ++i) {
@@ -595,6 +617,7 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
         return;
     }
     const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    refresh_residency();
     ensure_gather_pool();
     // Ensure any straggler worker from the prior step has exited run_work_steal before reusing state.
     while (workers_left_.load(std::memory_order_acquire) > 0) {
@@ -605,7 +628,7 @@ void PleStore::gather_tokens_begin(const std::int32_t* tokens, int T, const Ngra
 #endif
     }
     ngram_row_ids(params_, tokens, T, history, async_ids_);
-    dispatch_async(staging, n, /*willneed=*/true);
+    dispatch_async(staging, n);
 }
 
 void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory* histories, int T,
@@ -616,6 +639,7 @@ void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory*
         throw std::invalid_argument("PleStore::gather_rows_begin: more than 32 rows");
     }
     const std::size_t n = static_cast<std::size_t>(T) * kNgramHeads;
+    refresh_residency();
     ensure_gather_pool();
     while (workers_left_.load(std::memory_order_acquire) > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -628,7 +652,7 @@ void PleStore::gather_rows_begin(const std::int32_t* tokens, const NgramHistory*
         ngram_row_ids(params_, tokens + t, 1, histories[t],
                       async_ids_ + static_cast<std::size_t>(t) * kNgramHeads);
     }
-    dispatch_async(staging, n, /*willneed=*/true);
+    dispatch_async(staging, n);
 }
 
 void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramHistory* histories,
@@ -639,6 +663,7 @@ void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramH
         throw std::invalid_argument("PleStore::gather_seqs_begin: more than 32 rows");
     }
     const std::size_t n = static_cast<std::size_t>(B) * W * kNgramHeads;
+    refresh_residency();
     ensure_gather_pool();
     while (workers_left_.load(std::memory_order_acquire) > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -651,17 +676,16 @@ void PleStore::gather_seqs_begin(const std::int32_t* tokens, int W, const NgramH
         ngram_row_ids(params_, tokens + static_cast<std::size_t>(b) * W, W, histories[b],
                       async_ids_ + static_cast<std::size_t>(b) * W * kNgramHeads);
     }
-    dispatch_async(staging, n, /*willneed=*/true);
+    dispatch_async(staging, n);
 }
 
-void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n, bool willneed) {
+void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n) {
     {
         std::lock_guard lock(pool_mu_);
-        job_ids_      = async_ids_;
-        job_staging_  = staging;
-        job_total_    = n;
-        job_chunk_    = 8;
-        job_willneed_ = willneed;
+        job_ids_     = async_ids_;
+        job_staging_ = staging;
+        job_total_   = n;
+        job_chunk_   = 8;
         job_advise_next_.store(0, std::memory_order_relaxed);
         job_next_.store(0, std::memory_order_relaxed);
         job_done_.store(0, std::memory_order_relaxed);
@@ -674,7 +698,7 @@ void PleStore::dispatch_async(std::uint8_t* staging, std::size_t n, bool willnee
 
 void PleStore::gather_tokens_finish() {
     if (!async_active_) return;
-    run_work_steal(job_ids_, job_staging_, job_total_, job_chunk_, job_willneed_);
+    run_work_steal(job_ids_, job_staging_, job_total_, job_chunk_);
     while (job_done_.load(std::memory_order_acquire) < job_total_) {
 #if defined(__x86_64__) || defined(_M_X64)
         _mm_pause();
@@ -701,6 +725,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
         ids = heap_ids.data();
     }
     ngram_row_ids(params_, tokens, T, history, ids);
+    refresh_residency();
     if (T >= kParallelMinT) {
         ensure_gather_pool();
         while (workers_left_.load(std::memory_order_acquire) > 0) {
@@ -717,7 +742,6 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             job_staging_ = staging;
             job_total_   = n;
             job_chunk_   = chunk;
-            job_willneed_ = true;
             job_advise_next_.store(0, std::memory_order_relaxed);
             job_next_.store(0, std::memory_order_relaxed);
             job_done_.store(0, std::memory_order_relaxed);
@@ -725,7 +749,7 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
             ++job_gen_;
         }
         pool_cv_.notify_all();
-        run_work_steal(ids, staging, n, chunk, /*willneed=*/true);
+        run_work_steal(ids, staging, n, chunk);
         while (job_done_.load(std::memory_order_acquire) < n ||
                workers_left_.load(std::memory_order_acquire) > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -735,9 +759,9 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
 #endif
         }
     } else {
-        // Start every row's page-cache read before the first copy blocks on one (rows of the
-        // mapped file; the resident INT4 table needs none).
-        if (!mappings_.empty()) {
+        // Start every row's page-cache read before the first copy blocks on one (skip when the
+        // resident INT4 table is used or when the mapped shards are already warm in page cache).
+        if (!mappings_.empty() && !mappings_resident_.load(std::memory_order_relaxed)) {
             for (std::size_t i = 0; i < n; ++i) {
                 sys::advise_willneed_mapped(row_address(ids[i]), row_bytes_);
             }
