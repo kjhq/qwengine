@@ -94,3 +94,7 @@ target_link_libraries(test_batching PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME batching COMMAND test_batching)
+
+if(NOT WIN32)
+  add_test(NAME launcher_env COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_launcher_env.sh)
+endif()

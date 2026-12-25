@@ -47,6 +47,7 @@ Settings: environment variables, or shell assignments in $CONFIG (the environmen
   QWENGINE_PREFILL_CHUNK  prefill chunk tokens (default: 4096 on >=32 GB, 2048 on 24 GB)
   QWENGINE_EMBED_VRAM     optional 0|1 override for token embedding placement (auto keeps on host on 24 GB)
   QWENGINE_EXTRA_ARGS     extra server flags, split on whitespace (e.g. "--kv k8v4")
+  QWENGINE_KV_VMM         0 = allocate every slot's KV in full at start (fixed VRAM, e.g. next to a game); passed only when set
   QWENGINE_START_TIMEOUT  seconds start waits for /health (default 180)
 Relative paths are relative to \$ROOT ($ROOT).
 
@@ -79,7 +80,7 @@ case "${1:-help}" in
 esac
 
 # ---- settings: config file, then the environment on top ----------------------------------------------
-VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
+VARS=(QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_KV_VMM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT)
 declare -A explicit=()
 for name in "${VARS[@]}"; do
   if [[ -v $name ]]; then explicit[$name]="${!name}"; fi
@@ -134,6 +135,8 @@ QWENGINE_DFLASH_CODEBOOK_VRAM="${QWENGINE_DFLASH_CODEBOOK_VRAM-}"
 QWENGINE_EXTRA_ARGS="${QWENGINE_EXTRA_ARGS-}"
 QWENGINE_START_TIMEOUT="${QWENGINE_START_TIMEOUT:-180}"
 export HOST PORT QWENGINE_CTX QWENGINE_PREFILL_CHUNK QWENGINE_MODEL_DIR QWENGINE_DFLASH_DIR QWENGINE_LOOP_DIR QWENGINE_LOOP_DEPTH QWENGINE_LOOP_CD_OMEGA QWENGINE_EMBED_VRAM QWENGINE_DFLASH_CODEBOOK_VRAM QWENGINE_EXTRA_ARGS QWENGINE_START_TIMEOUT
+# The engine reads an empty QWENGINE_KV_VMM as 0, so an empty value must stay unset.
+if [[ -n "${QWENGINE_KV_VMM-}" ]]; then export QWENGINE_KV_VMM; else unset QWENGINE_KV_VMM; fi
 
 # ---- helpers --------------------------------------------------------------------------------------
 case "$HOST" in
