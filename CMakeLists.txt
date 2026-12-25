@@ -59,6 +59,7 @@ add_compile_definitions(
 
 option(QWENGINE_BUILD_TESTS "Build qwengine tests" OFF)
 option(QWENGINE_BUILD_BENCH "Build qwengine-bench" ON)
+option(QWENGINE_CCACHE "Compile through ccache when it is installed" ON)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -72,6 +73,23 @@ endif()
 if(CMAKE_GENERATOR MATCHES "Ninja")
   set_property(GLOBAL PROPERTY JOB_POOLS qwengine_link=1)
   set(CMAKE_JOB_POOL_LINK qwengine_link)
+endif()
+
+# The project has no C++ modules, and scanning for them makes every C++ compile uncacheable.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# Reuse unchanged objects across checkouts and worktrees. The base directory and NOHASHDIR keep
+# the checkout path out of the cache key.
+if(QWENGINE_CCACHE AND NOT WIN32)
+  find_program(QWENGINE_CCACHE_PROGRAM ccache)
+  if(QWENGINE_CCACHE_PROGRAM)
+    foreach(_qw_lang IN ITEMS C CXX CUDA)
+      if(NOT DEFINED CMAKE_${_qw_lang}_COMPILER_LAUNCHER)
+        set(CMAKE_${_qw_lang}_COMPILER_LAUNCHER "${CMAKE_COMMAND}" -E env
+          "CCACHE_BASEDIR=${CMAKE_SOURCE_DIR}" CCACHE_NOHASHDIR=1 "${QWENGINE_CCACHE_PROGRAM}")
+      endif()
+    endforeach()
+  endif()
 endif()
 
 include(cmake/Dependencies.cmake)

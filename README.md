@@ -191,6 +191,8 @@ cmake --preset dev -DCMAKE_CUDA_COMPILER=/opt/cuda/bin/nvcc
 cmake --build build -j && ctest --preset dev --output-on-failure
 ```
 
+If `ccache` is installed, builds use it, so a second checkout or worktree reuses unchanged objects. Turn it off with `-DQWENGINE_CCACHE=OFF`.
+
 </details>
 
 <details>
