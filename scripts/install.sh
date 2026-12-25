@@ -801,6 +801,11 @@ else
 
   available_kib="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
   jobs=$(( available_kib / (2 * 1048576) ))
+  # A compile job peaks below 1 GiB, so low free memory still allows up to 6 jobs.
+  if (( jobs < 6 )); then
+    jobs=$(( available_kib / 1048576 ))
+    (( jobs <= 6 )) || jobs=6
+  fi
   (( jobs <= $(nproc) )) || jobs=$(nproc)
   (( jobs >= 1 )) || jobs=1
 
